@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>AR Detector</title>
+  <style>
+    * { margin:0; padding:0; box-sizing:border-box; }
+    body { background:#000; overflow:hidden; }
+    #video  { position:fixed; top:0; left:0; width:100vw; height:100vh; object-fit:cover; z-index:1; }
+    #canvas { display:none; }
+    #status { position:fixed; bottom:20px; left:50%; transform:translateX(-50%);
+              background:rgba(0,0,0,0.6); color:#fff; font-family:Arial,sans-serif;
+              font-size:14px; padding:6px 16px; border-radius:20px; z-index:10; }
+  </style>
+</head>
+<body>
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="canvas"></canvas>
+  <div id="status">Starting camera...</div>
+ 
+  <script async src="https://docs.opencv.org/4.8.0/opencv.js"
+          onload="onOpenCvReady()"></script>
+ 
+  <script>
+ 
+  // ── Configuration ────────────────────────────────────────────────
+  // List every target here. id must match the trained JSON file name.
+  const TARGETS = [
+    { id:"pink_lily",      points:10, file:"targets/target_pink_lily.json"      },
+    { id:"caladium_leaf",  points:15, file:"targets/target_caladium_leaf.json"  },
+    { id:"green_orchid",   points:10, file:"targets/target_green_orchid.json"   },
+    { id:"orange_lily",    points:10, file:"targets/target_orange_lily.json"    },
+    { id:"blue_hibiscus",  points:20, file:"targets/target_blue_hibiscus.json"  },
+    { id:"tiger_orchid",   points:25, file:"targets/target_tiger_orchid.json"   },
+    { id:"blue_lily",      points:15, file:"targets/target_blue_lily.json"      },
+    { id:"teal_orchid",    points:10, file:"targets/target_teal_orchid.json"    },
+    { id:"purple_lily",    points:20, file:"targets/target_purple_lily.json"    },
+    { id:"pink_dahlia",    points:15, file:"targets/target_pink_dahlia.json"    },
+    { id:"cattleya",       points:25, file:"targets/target_cattleya.json"       },
+    { id:"daffodil",       points:10, file:"targets/target_daffodil.json"       },
+    { id:"sky_hibiscus",   points:10, file:"targets/target_sky_hibiscus.json"   },
+    { id:"red_anthurium",  points:30, file:"targets/target_red_anthurium.json"  },
+    { id:"pink_anthurium", points:20, file:"targets/target_pink_anthurium.json" }
+  ];
+ 
+  const MATCH_THRESHOLD = 15;  // raise if false positives, lower if misses
+  const FRAME_SKIP      = 3;   // analyse every Nth frame to save CPU
+  const COOLDOWN_FRAMES = 90;  // frames to pause after a successful scan (~3 sec)
+ 
+  // ── State ────────────────────────────────────────────────────────
+  let loadedTargets = [];
+  let cvReady       = false;
+  let frameCount    = 0;
+  let cooldown      = 0;
+  const video       = document.getElementById("video");
+  const canvas      = document.getElementById("canvas");
+  const ctx         = canvas.getContext("2d");
+  const statusEl    = document.getElementById("status");
+ 
+  // ── OpenCV ready callback ─────────────────────────────────────────
+  function onOpenCvReady() {
+    cvReady = true;
+    setStatus("Loading targets...");
+    loadAllTargets().then(startCamera);
+  }
+ 
+  // ── Load target JSON files ────────────────────────────────────────
+  async function loadAllTargets() {
+    for (const t of TARGETS) {
+      try {
+        const res  = await fetch(t.file);
+        const data = await res.json();
+        loadedTargets.push({
+          id:          data.id,
+          points:      t.points,
+          descriptors: new Uint8Array(data.descriptors)
+        });
+      } catch(e) { console.warn("Could not load:", t.file); }
+    }
+    setStatus("Targets loaded: " + loadedTargets.length);
+  }
+ 
+  // ── Start rear camera ─────────────────────────────────────────────
+  async function startCamera() {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal:"environment" }, width:{ideal:1280}, height:{ideal:720} },
+        audio: false
+      });
+      video.srcObject = stream;
+      await video.play();
+      setStatus("Point camera at a flower!");
+      requestAnimationFrame(gameLoop);
+    } catch(e) {
+      setStatus("Camera access denied. Please allow camera and reload.");
+    }
+  }
+ 
+  // ── Main detection loop ───────────────────────────────────────────
+  function gameLoop() {
+    requestAnimationFrame(gameLoop);
+    frameCount++;
+    if (frameCount % FRAME_SKIP !== 0) return;
+    if (cooldown > 0) { cooldown--; return; }
+    if (video.videoWidth === 0) return;
+ 
+    // Capture current frame
+    canvas.width  = video.videoWidth;
+    canvas.height = video.videoHeight;
+    ctx.drawImage(video, 0, 0);
+    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+ 
+    // Convert to greyscale
+    const mat  = cv.matFromImageData(imageData);
+    const grey = new cv.Mat();
+    cv.cvtColor(mat, grey, cv.COLOR_RGBA2GRAY);
+    mat.delete();
+ 
+    // Detect keypoints with FAST
+    const keypoints = new cv.KeyPointVector();
+    const fast = new cv.FastFeatureDetector(20, true);
+    fast.detect(grey, keypoints);
+    fast.delete();
+ 
+    if (keypoints.size() < 5) {
+      grey.delete(); keypoints.delete(); return;
+    }
+ 
+    // Compute BRIEF descriptors
+    const frameDesc = new cv.Mat();
+    const brief = new cv.xfeatures2d_BriefDescriptorExtractor();
+    brief.compute(grey, keypoints, frameDesc);
+    brief.delete(); grey.delete(); keypoints.delete();
+ 
+    // Match against each target
+    let bestTarget = null;
+    let bestCount  = 0;
+ 
+    for (const target of loadedTargets) {
+      const rows       = target.descriptors.length / 32;
+      const targetDesc = new cv.Mat(rows, 32, cv.CV_8U);
+      targetDesc.data.set(target.descriptors);
+ 
+      const matcher = new cv.BFMatcher(cv.NORM_HAMMING, true);
+      const matches = new cv.DMatchVector();
+      matcher.match(frameDesc, targetDesc, matches);
+ 
+      let good = 0;
+      for (let i = 0; i < matches.size(); i++) {
+        if (matches.get(i).distance < 50) good++;
+      }
+ 
+      matches.delete(); targetDesc.delete(); matcher.delete();
+ 
+      if (good > bestCount) { bestCount = good; bestTarget = target; }
+    }
+ 
+    frameDesc.delete();
+ 
+    // If confident match found, send message to Unity
+    if (bestCount >= MATCH_THRESHOLD && bestTarget) {
+      const message = bestTarget.id + ":" + bestTarget.points;
+      sendToUnity(message);
+      setStatus("Found: " + bestTarget.id + " (+" + bestTarget.points + " pts)");
+      cooldown = COOLDOWN_FRAMES;
+    }
+  }
+ 
+  // ── Send message to Unity ─────────────────────────────────────────
+  // This function handles both Android and iOS Unity WebView bridges
+  function sendToUnity(message) {
+    try {
+      // Android bridge (gree/unity-webview)
+      if (window.Unity) {
+        window.Unity.call(message);
+        return;
+      }
+      // iOS bridge (gree/unity-webview)
+      if (window.webkit && window.webkit.messageHandlers
+          && window.webkit.messageHandlers.unityControl) {
+        window.webkit.messageHandlers.unityControl.postMessage(message);
+        return;
+      }
+      // Fallback: log for testing in desktop browser
+      console.log("UNITY MESSAGE:", message);
+    } catch(e) {
+      console.error("Failed to send to Unity:", e);
+    }
+  }
+ 
+  function setStatus(msg) { statusEl.textContent = msg; }
+ 
+  </script>
+</body>
+</html>

@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>AR Target Trainer</title>
+  <style>
+    body { font-family: Arial, sans-serif; max-width: 700px; margin: 40px auto; padding: 20px; }
+    h1 { color: #1B4F72; }
+    label { display:block; margin-top: 14px; font-weight: bold; font-size: 15px; }
+    input[type="text"], input[type="number"] {
+      width: 100%; padding: 10px; font-size: 15px; margin-top: 6px;
+      border: 1px solid #ccc; border-radius: 6px;
+    }
+    input[type="file"] { margin-top: 8px; font-size: 15px; }
+    button {
+      margin-top: 20px; width: 100%; padding: 14px;
+      background: #2E86C1; color: white; border: none;
+      font-size: 16px; border-radius: 8px; cursor: pointer;
+    }
+    button:hover { background: #1B4F72; }
+    button:disabled { background: #aaa; cursor: not-allowed; }
+    #log {
+      background: #1a1a2e; color: #00ff88; padding: 14px;
+      margin-top: 20px; border-radius: 8px;
+      white-space: pre-wrap; font-family: monospace; font-size: 13px;
+      min-height: 100px; max-height: 300px; overflow-y: auto;
+    }
+    #preview { max-width: 100%; margin-top: 12px; border: 2px solid #ccc; border-radius: 6px; display:none; }
+    .status-bar {
+      margin-top: 10px; padding: 8px 14px; border-radius: 6px;
+      font-size: 14px; display: none;
+    }
+    .status-bar.loading { background: #FEF9E7; color: #7D6608; display: block; }
+    .status-bar.success { background: #EAFAF1; color: #1E8449; display: block; }
+    .status-bar.error   { background: #FDEDEC; color: #922B21; display: block; }
+  </style>
+</head>
+<body>
+  <h1>AR Target Trainer</h1>
+  <p>Train each flower image to generate a <code>.json</code> file for the targets/ folder.<br>
+     Uses ORB — compatible with all browsers, no extra libraries needed.</p>
+
+  <div id="statusBar" class="status-bar">Loading OpenCV.js — please wait...</div>
+
+  <label>Target ID (lowercase, underscores only — must match detector.html exactly)</label>
+  <input type="text" id="targetId" placeholder="e.g. pink_lily">
+
+  <label>Display Name (shown to player)</label>
+  <input type="text" id="targetName" placeholder="e.g. Pink Lily">
+
+  <label>Point Value</label>
+  <input type="number" id="pointValue" value="10" min="1">
+
+  <label>Select Image File (use the exact file you will print)</label>
+  <input type="file" id="imageFile" accept="image/*">
+  <img id="preview">
+
+  <button id="trainBtn" onclick="trainTarget()" disabled>
+    Waiting for OpenCV...
+  </button>
+
+  <div id="log">Initialising...</div>
+
+  <!-- Standard OpenCV.js — no contrib needed -->
+  <script async src="https://docs.opencv.org/4.8.0/opencv.js"
+          onload="onOpenCvReady()"></script>
+
+  <!-- FileSaver for triggering download -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/FileSaver.js/2.0.5/FileSaver.min.js"></script>
+
+  <script>
+    let cvLoaded = false;
+
+    function log(msg) {
+      const el = document.getElementById('log');
+      el.textContent += '\n' + msg;
+      el.scrollTop = el.scrollHeight;
+    }
+
+    function setStatus(msg, type) {
+      const bar = document.getElementById('statusBar');
+      bar.textContent = msg;
+      bar.className = 'status-bar ' + (type || '');
+    }
+
+    function onOpenCvReady() {
+      cvLoaded = true;
+      document.getElementById('trainBtn').disabled = false;
+      document.getElementById('trainBtn').textContent = 'Train This Target';
+      setStatus('OpenCV ready. Fill in the fields and click Train.', 'success');
+      log('OpenCV.js loaded successfully.');
+      log('Using ORB descriptor — works in all browsers.');
+    }
+
+    // Show image preview when file is selected
+    document.getElementById('imageFile').addEventListener('change', function(e) {
+      const file = e.target.files[0];
+      if (!file) return;
+      const preview = document.getElementById('preview');
+      preview.src = URL.createObjectURL(file);
+      preview.style.display = 'block';
+    });
+
+    function trainTarget() {
+      if (!cvLoaded) {
+        alert('OpenCV is still loading. Please wait a moment.');
+        return;
+      }
+
+      const id         = document.getElementById('targetId').value.trim().replace(/\s+/g, '_').toLowerCase();
+      const name       = document.getElementById('targetName').value.trim();
+      const points     = parseInt(document.getElementById('pointValue').value);
+      const fileInput  = document.getElementById('imageFile');
+
+      // Validation
+      if (!id) { alert('Please enter a Target ID.'); return; }
+      if (!name) { alert('Please enter a Display Name.'); return; }
+      if (isNaN(points) || points < 1) { alert('Please enter a valid point value.'); return; }
+      if (!fileInput.files || !fileInput.files[0]) { alert('Please select an image file.'); return; }
+      if (!/^[a-z0-9_]+$/.test(id)) { alert('Target ID must be lowercase letters, numbers, and underscores only.'); return; }
+
+      const btn = document.getElementById('trainBtn');
+      btn.disabled = true;
+      btn.textContent = 'Training...';
+      setStatus('Training ' + name + ' — please wait...', 'loading');
+      log('\n── Training: ' + name + ' (' + id + ') ──');
+
+      const reader = new FileReader();
+      reader.onload = function(e) {
+        const img = new Image();
+        img.onload = function() {
+          try {
+            log('Image loaded: ' + img.width + 'x' + img.height + 'px');
+
+            // Draw image to canvas
+            const canvas = document.createElement('canvas');
+            canvas.width  = img.width;
+            canvas.height = img.height;
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(img, 0, 0);
+            const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+
+            // Convert to greyscale OpenCV Mat
+            const mat  = cv.matFromImageData(imageData);
+            const grey = new cv.Mat();
+            cv.cvtColor(mat, grey, cv.COLOR_RGBA2GRAY);
+            mat.delete();
+            log('Converted to greyscale.');
+
+            // Use ORB — detects keypoints AND computes descriptors in one step
+            // ORB is fully built into standard OpenCV.js, no contrib needed
+            const orb        = new cv.ORB(500); // max 500 keypoints
+            const keypoints  = new cv.KeyPointVector();
+            const descriptors = new cv.Mat();
+            const mask        = new cv.Mat();
+
+            orb.detectAndCompute(grey, mask, keypoints, descriptors);
+
+            grey.delete();
+            mask.delete();
+            orb.delete();
+
+            const kpCount = keypoints.size();
+            log('Keypoints detected: ' + kpCount);
+
+            if (kpCount < 20) {
+              log('WARNING: Very few keypoints (' + kpCount + '). This image may not track reliably.');
+              log('Consider using a more detailed image with richer texture.');
+            } else {
+              log('Keypoint quality: GOOD (' + kpCount + ' points found)');
+            }
+
+            // Extract keypoint positions as plain array
+            const kpData = [];
+            for (let i = 0; i < keypoints.size(); i++) {
+              const kp = keypoints.get(i);
+              kpData.push({ x: kp.pt.x, y: kp.pt.y, size: kp.size, angle: kp.angle });
+            }
+            keypoints.delete();
+
+            // Extract descriptor bytes
+            const descArray = Array.from(descriptors.data);
+            descriptors.delete();
+
+            log('Descriptor bytes: ' + descArray.length);
+
+            // Package into target JSON format
+            const targetData = {
+              id:          id,
+              name:        name,
+              pointValue:  points,
+              width:       img.width,
+              height:      img.height,
+              descriptor:  'ORB',
+              keypoints:   kpData,
+              descriptors: descArray
+            };
+
+            // Trigger download
+            const json = JSON.stringify(targetData);
+            const blob = new Blob([json], { type: 'application/json' });
+            saveAs(blob, 'target_' + id + '.json');
+
+            log('Download triggered: target_' + id + '.json');
+            log('Move this file into your targets/ folder.');
+            log('── Done! ──');
+
+            setStatus('Success! target_' + id + '.json downloaded. Check your Downloads folder.', 'success');
+
+          } catch (err) {
+            log('ERROR: ' + err.message);
+            setStatus('Training failed: ' + err.message, 'error');
+            console.error(err);
+          }
+
+          btn.disabled = false;
+          btn.textContent = 'Train This Target';
+        };
+
+        img.onerror = function() {
+          log('ERROR: Could not load the image file.');
+          setStatus('Could not load image. Try a different file.', 'error');
+          btn.disabled = false;
+          btn.textContent = 'Train This Target';
+        };
+
+        img.src = e.target.result;
+      };
+
+      reader.readAsDataURL(fileInput.files[0]);
+    }
+  </script>
+</body>
+</html>
