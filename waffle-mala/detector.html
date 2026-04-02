@@ -7,25 +7,53 @@
   <style>
     * { margin:0; padding:0; box-sizing:border-box; }
     body { background:#000; overflow:hidden; }
-    #video  { position:fixed; top:0; left:0; width:100vw; height:100vh; object-fit:cover; z-index:1; }
+
+    #video {
+      position:fixed; top:0; left:0;
+      width:100vw; height:100vh;
+      object-fit:cover; z-index:1;
+    }
+
     #canvas { display:none; }
-    #status { position:fixed; bottom:20px; left:50%; transform:translateX(-50%);
-              background:rgba(0,0,0,0.6); color:#fff; font-family:Arial,sans-serif;
-              font-size:14px; padding:6px 16px; border-radius:20px; z-index:10; }
+
+    #status {
+      position:fixed; bottom:30px; left:50%;
+      transform:translateX(-50%);
+      background:rgba(0,0,0,0.65);
+      color:#fff; font-family:Arial,sans-serif;
+      font-size:16px; padding:10px 22px;
+      border-radius:24px; z-index:10;
+      text-align:center; max-width:85vw;
+      transition: background 0.3s;
+    }
+
+    #status.found {
+      background: rgba(0,150,50,0.85);
+    }
+
+    #debug {
+      position:fixed; top:10px; left:10px;
+      color:rgba(255,255,255,0.5);
+      font-family:monospace; font-size:11px;
+      z-index:10; pointer-events:none;
+    }
   </style>
 </head>
 <body>
+
   <video id="video" autoplay playsinline muted></video>
   <canvas id="canvas"></canvas>
-  <div id="status">Starting camera...</div>
- 
+  <div id="status">Starting...</div>
+  <div id="debug" id="debug"></div>
+
+  <!-- Standard OpenCV.js — same version used in trainer -->
   <script async src="https://docs.opencv.org/4.8.0/opencv.js"
           onload="onOpenCvReady()"></script>
- 
+
   <script>
- 
-  // ── Configuration ────────────────────────────────────────────────
-  // List every target here. id must match the trained JSON file name.
+
+  // ── Target Definitions ─────────────────────────────────────────────────
+  // Each id must EXACTLY match what you typed in the trainer Target ID field
   const TARGETS = [
     { id:"pink_lily",      points:10, file:"targets/target_pink_lily.json"      },
     { id:"caladium_leaf",  points:15, file:"targets/target_caladium_leaf.json"  },
@@ -43,154 +71,214 @@
     { id:"red_anthurium",  points:30, file:"targets/target_red_anthurium.json"  },
     { id:"pink_anthurium", points:20, file:"targets/target_pink_anthurium.json" }
   ];
- 
-  const MATCH_THRESHOLD = 15;  // raise if false positives, lower if misses
-  const FRAME_SKIP      = 3;   // analyse every Nth frame to save CPU
-  const COOLDOWN_FRAMES = 90;  // frames to pause after a successful scan (~3 sec)
- 
-  // ── State ────────────────────────────────────────────────────────
+
+  // ── Tuning Parameters ──────────────────────────────────────────────────
+  const MATCH_THRESHOLD = 10;   // minimum good matches to confirm detection
+                                 // lower = more sensitive, higher = more strict
+  const FRAME_SKIP      = 3;    // analyse every Nth frame (saves CPU)
+  const COOLDOWN_FRAMES = 90;   // frames to pause after a scan (~3 sec at 30fps)
+
+  // ── State ──────────────────────────────────────────────────────────────
   let loadedTargets = [];
   let cvReady       = false;
   let frameCount    = 0;
   let cooldown      = 0;
-  const video       = document.getElementById("video");
-  const canvas      = document.getElementById("canvas");
-  const ctx         = canvas.getContext("2d");
-  const statusEl    = document.getElementById("status");
- 
-  // ── OpenCV ready callback ─────────────────────────────────────────
+
+  const video    = document.getElementById('video');
+  const canvas   = document.getElementById('canvas');
+  const ctx      = canvas.getContext('2d');
+  const statusEl = document.getElementById('status');
+  const debugEl  = document.getElementById('debug');
+
+  // ── OpenCV Ready ───────────────────────────────────────────────────────
   function onOpenCvReady() {
     cvReady = true;
-    setStatus("Loading targets...");
-    loadAllTargets().then(startCamera);
+    setStatus('Loading targets...');
+    loadAllTargets().then(() => {
+      startCamera();
+    });
   }
- 
-  // ── Load target JSON files ────────────────────────────────────────
+
+  // ── Load Target JSON Files ─────────────────────────────────────────────
   async function loadAllTargets() {
+    let loaded = 0;
     for (const t of TARGETS) {
       try {
         const res  = await fetch(t.file);
+        if (!res.ok) { console.warn('File not found:', t.file); continue; }
         const data = await res.json();
         loadedTargets.push({
           id:          data.id,
           points:      t.points,
-          descriptors: new Uint8Array(data.descriptors)
+          // Store descriptors as Uint8Array for fast access
+          descriptors: new Uint8Array(data.descriptors),
+          descRows:    data.keypoints.length
         });
-      } catch(e) { console.warn("Could not load:", t.file); }
+        loaded++;
+        setStatus('Loading targets... ' + loaded + '/' + TARGETS.length);
+      } catch(e) {
+        console.warn('Could not load target:', t.file, e.message);
+      }
     }
-    setStatus("Targets loaded: " + loadedTargets.length);
+    console.log('Targets loaded:', loaded);
   }
- 
-  // ── Start rear camera ─────────────────────────────────────────────
+
+  // ── Start Rear Camera ──────────────────────────────────────────────────
   async function startCamera() {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal:"environment" }, width:{ideal:1280}, height:{ideal:720} },
+        video: {
+          facingMode: { ideal: 'environment' },
+          width:  { ideal: 1280 },
+          height: { ideal: 720 }
+        },
         audio: false
       });
       video.srcObject = stream;
       await video.play();
-      setStatus("Point camera at a flower!");
+      setStatus('Point camera at a flower!');
       requestAnimationFrame(gameLoop);
     } catch(e) {
-      setStatus("Camera access denied. Please allow camera and reload.");
+      setStatus('Camera access denied. Please allow camera and reload.');
+      console.error('Camera error:', e);
     }
   }
- 
-  // ── Main detection loop ───────────────────────────────────────────
+
+  // ── Main Detection Loop ────────────────────────────────────────────────
   function gameLoop() {
     requestAnimationFrame(gameLoop);
     frameCount++;
+
+    // Skip frames to save CPU
     if (frameCount % FRAME_SKIP !== 0) return;
+
+    // Cooldown after a successful scan
     if (cooldown > 0) { cooldown--; return; }
-    if (video.videoWidth === 0) return;
- 
-    // Capture current frame
+
+    // Video not ready yet
+    if (!cvReady || video.videoWidth === 0 || loadedTargets.length === 0) return;
+
+    // ── Capture Frame ────────────────────────────────────────────────────
     canvas.width  = video.videoWidth;
     canvas.height = video.videoHeight;
     ctx.drawImage(video, 0, 0);
     const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
- 
-    // Convert to greyscale
+
+    // ── Convert to Greyscale ─────────────────────────────────────────────
     const mat  = cv.matFromImageData(imageData);
     const grey = new cv.Mat();
     cv.cvtColor(mat, grey, cv.COLOR_RGBA2GRAY);
     mat.delete();
- 
-    // Detect keypoints with FAST
-    const keypoints = new cv.KeyPointVector();
-    const fast = new cv.FastFeatureDetector(20, true);
-    fast.detect(grey, keypoints);
-    fast.delete();
- 
-    if (keypoints.size() < 5) {
-      grey.delete(); keypoints.delete(); return;
+
+    // ── ORB Detection + Description ──────────────────────────────────────
+    // Uses the same ORB as trainer.html so descriptors are compatible
+    let keypoints   = new cv.KeyPointVector();
+    let frameDesc   = new cv.Mat();
+    const mask      = new cv.Mat();
+    const orb       = new cv.ORB(500);
+
+    orb.detectAndCompute(grey, mask, keypoints, frameDesc);
+    orb.delete(); grey.delete(); mask.delete();
+
+    const kpCount = keypoints.size();
+    keypoints.delete();
+
+    debugEl.textContent = 'Keypoints: ' + kpCount + ' | Targets: ' + loadedTargets.length;
+
+    if (kpCount < 5 || frameDesc.rows === 0) {
+      frameDesc.delete();
+      return;
     }
- 
-    // Compute BRIEF descriptors
-    const frameDesc = new cv.Mat();
-    const brief = new cv.xfeatures2d_BriefDescriptorExtractor();
-    brief.compute(grey, keypoints, frameDesc);
-    brief.delete(); grey.delete(); keypoints.delete();
- 
-    // Match against each target
+
+    // ── Match Against Each Target ─────────────────────────────────────────
     let bestTarget = null;
     let bestCount  = 0;
- 
+
     for (const target of loadedTargets) {
-      const rows       = target.descriptors.length / 32;
-      const targetDesc = new cv.Mat(rows, 32, cv.CV_8U);
-      targetDesc.data.set(target.descriptors);
- 
-      const matcher = new cv.BFMatcher(cv.NORM_HAMMING, true);
-      const matches = new cv.DMatchVector();
-      matcher.match(frameDesc, targetDesc, matches);
- 
-      let good = 0;
-      for (let i = 0; i < matches.size(); i++) {
-        if (matches.get(i).distance < 50) good++;
+      try {
+        // Rebuild target descriptor Mat from stored Uint8Array
+        const cols       = 32; // ORB descriptor is 32 bytes per keypoint
+        const rows       = target.descriptors.length / cols;
+        if (rows < 1) continue;
+
+        const targetDesc = new cv.Mat(rows, cols, cv.CV_8U);
+        targetDesc.data.set(target.descriptors);
+
+        // BFMatcher with Hamming distance (correct for ORB binary descriptors)
+        const matcher = new cv.BFMatcher(cv.NORM_HAMMING, true);
+        const matches = new cv.DMatchVector();
+        matcher.match(frameDesc, targetDesc, matches);
+
+        // Count good matches — Hamming distance below 60 is a strong match
+        let good = 0;
+        for (let i = 0; i < matches.size(); i++) {
+          if (matches.get(i).distance < 60) good++;
+        }
+
+        matches.delete();
+        targetDesc.delete();
+        matcher.delete();
+
+        if (good > bestCount) {
+          bestCount  = good;
+          bestTarget = target;
+        }
+      } catch(e) {
+        console.warn('Match error for', target.id, e.message);
       }
- 
-      matches.delete(); targetDesc.delete(); matcher.delete();
- 
-      if (good > bestCount) { bestCount = good; bestTarget = target; }
     }
- 
+
     frameDesc.delete();
- 
-    // If confident match found, send message to Unity
+
+    // ── Decision ──────────────────────────────────────────────────────────
     if (bestCount >= MATCH_THRESHOLD && bestTarget) {
-      const message = bestTarget.id + ":" + bestTarget.points;
-      sendToUnity(message);
-      setStatus("Found: " + bestTarget.id + " (+" + bestTarget.points + " pts)");
+
+      // Send message to Unity if running inside WebView
+      sendToUnity(bestTarget.id + ':' + bestTarget.points);
+
+      // Update status
+      statusEl.classList.add('found');
+      setStatus('Found: ' + bestTarget.id + '  (+' + bestTarget.points + ' pts)');
+
+      // Cooldown — pause scanning so same target isn't triggered repeatedly
       cooldown = COOLDOWN_FRAMES;
+
+      // Reset status after cooldown
+      setTimeout(() => {
+        statusEl.classList.remove('found');
+        setStatus('Point camera at a flower!');
+      }, 3000);
+
+      console.log('Detected:', bestTarget.id, '| Matches:', bestCount);
+
     }
   }
- 
-  // ── Send message to Unity ─────────────────────────────────────────
-  // This function handles both Android and iOS Unity WebView bridges
+
+  // ── Send Message to Unity ─────────────────────────────────────────────
+  // Works for both Android and iOS Unity WebView bridges
   function sendToUnity(message) {
     try {
-      // Android bridge (gree/unity-webview)
       if (window.Unity) {
-        window.Unity.call(message);
+        window.Unity.call(message); // Android
         return;
       }
-      // iOS bridge (gree/unity-webview)
-      if (window.webkit && window.webkit.messageHandlers
-          && window.webkit.messageHandlers.unityControl) {
-        window.webkit.messageHandlers.unityControl.postMessage(message);
+      if (window.webkit &&
+          window.webkit.messageHandlers &&
+          window.webkit.messageHandlers.unityControl) {
+        window.webkit.messageHandlers.unityControl.postMessage(message); // iOS
         return;
       }
-      // Fallback: log for testing in desktop browser
-      console.log("UNITY MESSAGE:", message);
+      // Not inside Unity — just log (useful for browser testing)
+      console.log('UNITY MESSAGE:', message);
     } catch(e) {
-      console.error("Failed to send to Unity:", e);
+      console.error('sendToUnity failed:', e);
     }
   }
- 
-  function setStatus(msg) { statusEl.textContent = msg; }
- 
+
+  function setStatus(msg) {
+    statusEl.textContent = msg;
+  }
+
   </script>
 </body>
 </html>
