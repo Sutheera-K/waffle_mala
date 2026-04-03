@@ -73,7 +73,7 @@
   ];
 
   // ── Tuning Parameters ──────────────────────────────────────────────────
-  const MATCH_THRESHOLD = 10;   // minimum good matches to confirm detection
+  const MATCH_THRESHOLD = 30;   // minimum good matches to confirm detection
                                  // lower = more sensitive, higher = more strict
   const FRAME_SKIP      = 3;    // analyse every Nth frame (saves CPU)
   const COOLDOWN_FRAMES = 90;   // frames to pause after a scan (~3 sec at 30fps)
@@ -212,7 +212,7 @@
         // Count good matches — Hamming distance below 60 is a strong match
         let good = 0;
         for (let i = 0; i < matches.size(); i++) {
-          if (matches.get(i).distance < 60) good++;
+          if (matches.get(i).distance < 40) good++;
         }
 
         matches.delete();
@@ -231,7 +231,50 @@
     frameDesc.delete();
 
     // ── Decision ──────────────────────────────────────────────────────────
-    if (bestCount >= MATCH_THRESHOLD && bestTarget) {
+   let bestTarget  = null;
+let bestCount   = 0;
+let secondCount = 0;
+
+for (const target of loadedTargets) {
+  try {
+    const cols       = 32;
+    const rows       = target.descriptors.length / cols;
+    if (rows < 1) continue;
+
+    const targetDesc = new cv.Mat(rows, cols, cv.CV_8U);
+    targetDesc.data.set(target.descriptors);
+
+    const matcher = new cv.BFMatcher(cv.NORM_HAMMING, true);
+    const matches = new cv.DMatchVector();
+    matcher.match(frameDesc, targetDesc, matches);
+
+    let good = 0;
+    for (let i = 0; i < matches.size(); i++) {
+      if (matches.get(i).distance < 40) good++;
+    }
+
+    matches.delete();
+    targetDesc.delete();
+    matcher.delete();
+
+    if (good > bestCount) {
+      secondCount = bestCount;
+      bestCount   = good;
+      bestTarget  = target;
+    } else if (good > secondCount) {
+      secondCount = good;
+    }
+  } catch(e) {
+    console.warn('Match error for', target.id, e.message);
+  }
+}
+
+frameDesc.delete();
+
+// Only trigger if:
+// 1. Best count is above threshold
+// 2. Best is clearly better than second best (gap of at least 5)
+if (bestCount >= MATCH_THRESHOLD && (bestCount - secondCount) >= 5 && bestTarget) {
 
       // Send message to Unity if running inside WebView
       sendToUnity(bestTarget.id + ':' + bestTarget.points);
