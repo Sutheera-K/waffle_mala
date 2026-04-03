@@ -44,16 +44,14 @@
   <video id="video" autoplay playsinline muted></video>
   <canvas id="canvas"></canvas>
   <div id="status">Starting...</div>
-  <div id="debug" id="debug"></div>
+  <div id="debug"></div>
 
-  <!-- Standard OpenCV.js — same version used in trainer -->
   <script async src="https://docs.opencv.org/4.8.0/opencv.js"
           onload="onOpenCvReady()"></script>
 
   <script>
 
   // ── Target Definitions ─────────────────────────────────────────────────
-  // Each id must EXACTLY match what you typed in the trainer Target ID field
   const TARGETS = [
     { id:"pink_lily",      points:10, file:"targets/target_pink_lily.json"      },
     { id:"caladium_leaf",  points:15, file:"targets/target_caladium_leaf.json"  },
@@ -73,8 +71,7 @@
   ];
 
   // ── Tuning Parameters ──────────────────────────────────────────────────
-  const MATCH_THRESHOLD = 30;   // minimum good matches to confirm detection
-                                 // lower = more sensitive, higher = more strict
+  const MATCH_THRESHOLD = 25;   // minimum good matches to confirm detection
   const FRAME_SKIP      = 3;    // analyse every Nth frame (saves CPU)
   const COOLDOWN_FRAMES = 90;   // frames to pause after a scan (~3 sec at 30fps)
 
@@ -104,13 +101,12 @@
     let loaded = 0;
     for (const t of TARGETS) {
       try {
-        const res  = await fetch(t.file);
+        const res = await fetch(t.file);
         if (!res.ok) { console.warn('File not found:', t.file); continue; }
         const data = await res.json();
         loadedTargets.push({
           id:          data.id,
           points:      t.points,
-          // Store descriptors as Uint8Array for fast access
           descriptors: new Uint8Array(data.descriptors),
           descRows:    data.keypoints.length
         });
@@ -149,33 +145,27 @@
     requestAnimationFrame(gameLoop);
     frameCount++;
 
-    // Skip frames to save CPU
     if (frameCount % FRAME_SKIP !== 0) return;
-
-    // Cooldown after a successful scan
     if (cooldown > 0) { cooldown--; return; }
-
-    // Video not ready yet
     if (!cvReady || video.videoWidth === 0 || loadedTargets.length === 0) return;
 
-    // ── Capture Frame ────────────────────────────────────────────────────
+    // Capture frame
     canvas.width  = video.videoWidth;
     canvas.height = video.videoHeight;
     ctx.drawImage(video, 0, 0);
     const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
 
-    // ── Convert to Greyscale ─────────────────────────────────────────────
+    // Convert to greyscale
     const mat  = cv.matFromImageData(imageData);
     const grey = new cv.Mat();
     cv.cvtColor(mat, grey, cv.COLOR_RGBA2GRAY);
     mat.delete();
 
-    // ── ORB Detection + Description ──────────────────────────────────────
-    // Uses the same ORB as trainer.html so descriptors are compatible
-    let keypoints   = new cv.KeyPointVector();
-    let frameDesc   = new cv.Mat();
-    const mask      = new cv.Mat();
-    const orb       = new cv.ORB(500);
+    // ORB detection and description
+    let keypoints = new cv.KeyPointVector();
+    let frameDesc = new cv.Mat();
+    const mask    = new cv.Mat();
+    const orb     = new cv.ORB(500);
 
     orb.detectAndCompute(grey, mask, keypoints, frameDesc);
     orb.delete(); grey.delete(); mask.delete();
@@ -190,26 +180,24 @@
       return;
     }
 
-    // ── Match Against Each Target ─────────────────────────────────────────
-    let bestTarget = null;
-    let bestCount  = 0;
+    // ── Match Against Each Target ──────────────────────────────────────
+    let bestTarget  = null;
+    let bestCount   = 0;
+    let secondCount = 0;
 
     for (const target of loadedTargets) {
       try {
-        // Rebuild target descriptor Mat from stored Uint8Array
-        const cols       = 32; // ORB descriptor is 32 bytes per keypoint
-        const rows       = target.descriptors.length / cols;
+        const cols = 32;
+        const rows = target.descriptors.length / cols;
         if (rows < 1) continue;
 
         const targetDesc = new cv.Mat(rows, cols, cv.CV_8U);
         targetDesc.data.set(target.descriptors);
 
-        // BFMatcher with Hamming distance (correct for ORB binary descriptors)
         const matcher = new cv.BFMatcher(cv.NORM_HAMMING, true);
         const matches = new cv.DMatchVector();
         matcher.match(frameDesc, targetDesc, matches);
 
-        // Count good matches — Hamming distance below 60 is a strong match
         let good = 0;
         for (let i = 0; i < matches.size(); i++) {
           if (matches.get(i).distance < 40) good++;
@@ -220,9 +208,13 @@
         matcher.delete();
 
         if (good > bestCount) {
-          bestCount  = good;
-          bestTarget = target;
+          secondCount = bestCount;
+          bestCount   = good;
+          bestTarget  = target;
+        } else if (good > secondCount) {
+          secondCount = good;
         }
+
       } catch(e) {
         console.warn('Match error for', target.id, e.message);
       }
@@ -230,88 +222,38 @@
 
     frameDesc.delete();
 
-    // ── Decision ──────────────────────────────────────────────────────────
-   let bestTarget  = null;
-let bestCount   = 0;
-let secondCount = 0;
+    // Only trigger if best is above threshold AND clearly better than second best
+    if (bestCount >= MATCH_THRESHOLD && (bestCount - secondCount) >= 5 && bestTarget) {
 
-for (const target of loadedTargets) {
-  try {
-    const cols       = 32;
-    const rows       = target.descriptors.length / cols;
-    if (rows < 1) continue;
-
-    const targetDesc = new cv.Mat(rows, cols, cv.CV_8U);
-    targetDesc.data.set(target.descriptors);
-
-    const matcher = new cv.BFMatcher(cv.NORM_HAMMING, true);
-    const matches = new cv.DMatchVector();
-    matcher.match(frameDesc, targetDesc, matches);
-
-    let good = 0;
-    for (let i = 0; i < matches.size(); i++) {
-      if (matches.get(i).distance < 40) good++;
-    }
-
-    matches.delete();
-    targetDesc.delete();
-    matcher.delete();
-
-    if (good > bestCount) {
-      secondCount = bestCount;
-      bestCount   = good;
-      bestTarget  = target;
-    } else if (good > secondCount) {
-      secondCount = good;
-    }
-  } catch(e) {
-    console.warn('Match error for', target.id, e.message);
-  }
-}
-
-frameDesc.delete();
-
-// Only trigger if:
-// 1. Best count is above threshold
-// 2. Best is clearly better than second best (gap of at least 5)
-if (bestCount >= MATCH_THRESHOLD && (bestCount - secondCount) >= 5 && bestTarget) {
-
-      // Send message to Unity if running inside WebView
       sendToUnity(bestTarget.id + ':' + bestTarget.points);
 
-      // Update status
       statusEl.classList.add('found');
       setStatus('Found: ' + bestTarget.id + '  (+' + bestTarget.points + ' pts)');
 
-      // Cooldown — pause scanning so same target isn't triggered repeatedly
       cooldown = COOLDOWN_FRAMES;
 
-      // Reset status after cooldown
       setTimeout(() => {
         statusEl.classList.remove('found');
         setStatus('Point camera at a flower!');
       }, 3000);
 
-      console.log('Detected:', bestTarget.id, '| Matches:', bestCount);
-
+      console.log('Detected:', bestTarget.id, '| Matches:', bestCount, '| Gap:', bestCount - secondCount);
     }
   }
 
-  // ── Send Message to Unity ─────────────────────────────────────────────
-  // Works for both Android and iOS Unity WebView bridges
+  // ── Send Message to Unity ──────────────────────────────────────────────
   function sendToUnity(message) {
     try {
       if (window.Unity) {
-        window.Unity.call(message); // Android
+        window.Unity.call(message);
         return;
       }
       if (window.webkit &&
           window.webkit.messageHandlers &&
           window.webkit.messageHandlers.unityControl) {
-        window.webkit.messageHandlers.unityControl.postMessage(message); // iOS
+        window.webkit.messageHandlers.unityControl.postMessage(message);
         return;
       }
-      // Not inside Unity — just log (useful for browser testing)
       console.log('UNITY MESSAGE:', message);
     } catch(e) {
       console.error('sendToUnity failed:', e);
